@@ -300,6 +300,11 @@ def test_the_access_log_line_does_not_contain_the_token(settings):
         "type": "http",
         "method": "GET",
         "path": "/reports/20240101-000000-abc123",
+        # uvicorn's h11 implementation sets raw_path to the request target
+        # partitioned at "?" -- the path portion only, never the query string
+        # (uvicorn/protocols/http/h11_impl.py). uvicorn >= 0.55 renders the
+        # access-log line from raw_path, so the scope must carry it.
+        "raw_path": b"/reports/20240101-000000-abc123",
         "query_string": f"token={token}&format=md".encode(),
         "headers": [],
     }
