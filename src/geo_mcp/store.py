@@ -32,8 +32,7 @@ CREATE TABLE IF NOT EXISTS runs (
   error TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_runs_project_kind ON runs(project, kind, created_at);
-CREATE INDEX IF NOT EXISTS idx_runs_user ON runs(user_id, created_at);
-"""
+"""  # idx_runs_user is created in __init__ — after the legacy-DB migration.
 
 
 def now() -> str:
@@ -61,10 +60,11 @@ class RunStore:
         self._lock = threading.Lock()
         with self._conn() as c:
             c.executescript(SCHEMA)
-            try:  # migrate a pre-OAuth database in place
+            try:  # migrate a pre-OAuth database in place (before idx_runs_user)
                 c.execute("ALTER TABLE runs ADD COLUMN user_id TEXT")
             except sqlite3.OperationalError:
                 pass  # column already present
+            c.execute("CREATE INDEX IF NOT EXISTS idx_runs_user ON runs(user_id, created_at)")
 
     def _conn(self) -> sqlite3.Connection:
         c = sqlite3.connect(self.db_path, timeout=30)

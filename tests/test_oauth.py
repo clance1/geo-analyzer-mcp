@@ -461,3 +461,22 @@ def test_cf_identity_unit_cache_and_validation(tmp_path: Path):
         assert route.call_count == 1  # cached
         respx.get(IDENTITY_URL).mock(return_value=httpx.Response(200, json={"no": "email"}))
         assert cf.identity("tok2") is None  # identity without an email is refused
+
+
+def test_legacy_runs_db_migrates_in_place(tmp_path: Path):
+    """A pre-0.2 runs.db (no user_id column) migrates on first open."""
+    import sqlite3
+
+    with sqlite3.connect(tmp_path / "runs.db") as c:
+        c.execute("CREATE TABLE runs (id TEXT PRIMARY KEY, kind TEXT NOT NULL, project TEXT, "
+                  "status TEXT NOT NULL, created_at TEXT NOT NULL, finished_at TEXT, trigger TEXT, "
+                  "params_json TEXT, metrics_json TEXT, alerts_json TEXT, progress_json TEXT, error TEXT)")
+        c.execute("INSERT INTO runs(id, kind, project, status, created_at) VALUES "
+                  "('20240101-000000-legacy1', 'page_audit', 'old', 'complete', '2024-01-01T00:00:00Z')")
+    from geo_mcp.store import RunStore
+
+    store = RunStore(tmp_path)  # migration must not raise
+    rid = store.create("page_audit", "p", {}, user_id="u1")
+    assert store.get(rid)["user_id"] == "u1"
+    assert store.get("20240101-000000-legacy1")["user_id"] is None  # legacy rows survive
+    assert [r["id"] for r in store.list(user_id="u1")] == [rid]
