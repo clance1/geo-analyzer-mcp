@@ -25,6 +25,7 @@ Every run is persisted (SQLite index + `report.md`, `report.html`, `data.json`),
 - [Install as a Hermes Agent Plugin](#install-as-a-hermes-agent-plugin)
 - [Configuration](#configuration)
 - [Project presets](#project-presets)
+- [OAuth: multi-account access & saved prompt payloads](#oauth-multi-account-access--saved-prompt-payloads)
 - [Connect a client](#connect-a-client)
 - [Automation (cron, CI, agents, webhooks)](#automation)
 - [Self-hosting over HTTP (Docker + Cloudflare Tunnel)](#self-hosting-over-http)
@@ -162,6 +163,60 @@ fallback — which is why the Claude Desktop example above sets none.
 Tools also accept ad-hoc `company` + `website` (+ `queries`, `competitors`) for one-off checks without a preset.
 
 **Variants are stable on purpose.** They're generated once per query and cached in `~/.geo-mcp/variants/`, so week-over-week changes reflect the engines, not new wording. Pass `regenerate_variants=true` to refresh.
+
+## OAuth: multi-account access & saved prompt payloads
+
+Set `GEO_PUBLIC_BASE_URL` (e.g. `https://geo.example.com`) and the server becomes an OAuth 2.1
+**authorization server + resource server** per the MCP spec:
+
+- `/.well-known/oauth-protected-resource` and `/.well-known/oauth-authorization-server` discovery
+- `/register` — RFC 7591 dynamic client registration (public clients)
+- `/authorize` — authorization code flow with **mandatory PKCE (S256)**, an email/password login form
+  and a one-click consent page (remembered per user + client, so later connections are instant)
+- `/token` — authorization-code and rotating refresh-token grants (refresh reuse revokes the family)
+- `/revoke` — RFC 7009
+
+Any MCP client that speaks the standard flow (Claude, ChatGPT connectors, Cursor, …) can now connect:
+it discovers the server, registers itself, pops the browser for login, and gets scoped access. The
+static `GEO_MCP_TOKEN` keeps working alongside OAuth as an **unscoped admin** (CLI, cron, report links).
+
+```bash
+# 1. create an account (per client organization)
+geo-mcp users add client@example.com
+
+# 2. optional: seed its prompt payload from an existing projects.yaml
+geo-mcp payloads import projects.yaml --user client@example.com
+
+# 3. connect a client to https://geo.example.com/mcp — it walks the OAuth flow itself
+```
+
+**Saved payloads.** Each account owns named *payloads* — the full prompt set (company, website,
+target queries with variants, competitors, facts) saved server-side. The client (or its agent)
+saves it once with the `save_payload` tool and then references it by name on every run:
+
+```
+save_payload(name="acme", company="Acme ADU", website="https://acmeadu.com",
+             queries=[{"query": "best ADU builder Austin", "variants": ["ADU contractors near me"]}])
+ai_visibility(project="acme")
+```
+
+Payloads and run history are **isolated per account**: a signed-in account sees only its own
+payloads, runs, trends and reports — never the server presets or another account's data. Admin
+accounts (`geo-mcp users add --admin`) and the static token see everything.
+
+Security notes: tokens are opaque and stored SHA-256-hashed; authorization codes are single-use
+(60 s); login attempts are throttled (10 failures / 15 min per email); the login/consent pages are
+CSP-locked and escape all input. Because OAuth browser clients each send a different `Origin`
+(chatgpt.com, claude.ai, …), Origin-header validation is disabled in OAuth mode — the bearer token
+is the gate; Host/DNS-rebinding validation stays on.
+
+Token lifetimes: `GEO_OAUTH_ACCESS_TTL_S` (default 3600) and `GEO_OAUTH_REFRESH_TTL_S` (default 30 days).
+
+**Reverse proxying (path-based routing).** The OAuth endpoints live at the root (`/authorize`,
+`/token`, `/register`, `/revoke`, `/.well-known/…`) next to `/mcp`. Route the well-known paths,
+`/mcp` and (if you use them) `/api/*` to this server, everything else to your other apps — e.g.
+with a Cloudflare tunnel public-hostname rule for `geo.example.com` path `/mcp*` plus the two
+`/.well-known/…` rules, while the bare hostname keeps serving your dashboard.
 
 ## Connect a client
 
@@ -363,16 +418,17 @@ All settings are environment variables (also read from `./.env` and `~/.geo-mcp/
 | `GEO_MCP_DATA_DIR` | `~/.geo-mcp` | Run history, reports, variant cache |
 | `GEO_MCP_PROJECTS` | `config/projects.yaml` | Absolute path to the presets file; overrides the lookup entirely |
 | `GEO_MCP_HOST` / `GEO_MCP_PORT` | `127.0.0.1` / `8765` | HTTP transport |
-| `GEO_MCP_TOKEN` | — | Bearer token for HTTP (required for non-localhost binds) |
+| `GEO_MCP_TOKEN` | — | Bearer token for HTTP (required for non-localhost binds without OAuth); unscoped admin alongside OAuth |
 | `GEO_MCP_ALLOWED_HOSTS` | — | Public hostnames (tunnel/reverse proxy), comma-separated |
-| `GEO_PUBLIC_BASE_URL` | — | Used for report links in webhooks |
+| `GEO_PUBLIC_BASE_URL` | — | Enables OAuth (issuer) and builds report links, e.g. `https://geo.example.com` |
+| `GEO_OAUTH_ACCESS_TTL_S` / `GEO_OAUTH_REFRESH_TTL_S` | `3600` / `2592000` | OAuth token lifetimes |
 | `GEO_WEBHOOK_URL` | — | Slack-compatible POST on run completion (includes alerts) |
 | `GEO_ALLOW_PRIVATE_TARGETS` | `false` | Allow page audits of private/LAN addresses |
 | `GEO_MCP_TRUSTED_PROXIES` | — | Peers whose `X-Forwarded-*` headers may be believed (IP or CIDR, comma-separated). Unset = the headers are ignored |
 
 ## Security
 
-- **HTTP auth**: constant-time bearer-token check on every route except `/healthz`. Generate a token with `python -c "import secrets; print(secrets.token_urlsafe(32))"`. A report link may carry the token as `?token=…` so it opens in a plain browser; the token is dropped from the request as soon as it has been read, so it is never written to the access log.
+- **HTTP auth**: constant-time bearer-token check on every route except `/healthz` (and the OAuth endpoints when OAuth is on). Generate a token with `python -c "import secrets; print(secrets.token_urlsafe(32))"`. A report link may carry the token as `?token=…` so it opens in a plain browser; the token is dropped from the request as soon as it has been read, so it is never written to the access log. With `GEO_PUBLIC_BASE_URL` set, OAuth 2.1 access tokens are accepted first and scope the request to that account's payloads and runs (see [OAuth](#oauth-multi-account-access--saved-prompt-payloads)).
 - **SSRF guard**: page audits refuse private, loopback, link-local, CGNAT (RFC 6598) and cloud-metadata addresses on every request *and every redirect hop*. The hostname is resolved **again at connect time** and the socket is opened to that validated address only — so a name that answers with a public IP during the check and a private IP at connect time (DNS rebinding) still cannot reach an internal host. Only the socket target changes: the URL, the `Host` header, TLS SNI and certificate verification stay on the hostname.
 - **Report rendering**: the HTML report is built from untrusted text (audited URLs, engine answers, model briefs, finding snippets). Those values are tag-stripped and escaped where they are interpolated, the generated HTML is then sanitised with `nh3` against an allowlist of the report's own tags, and the page is served with `Content-Security-Policy: default-src 'none'` — no script can run in a report, and the JSON-LD fix snippet stays copy-pasteable as text.
 - **DNS-rebinding protection** is on for localhost binds and for any host listed in `GEO_MCP_ALLOWED_HOSTS`.

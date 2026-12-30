@@ -8,6 +8,8 @@
   geo-mcp trends --project local-construction --kind ai-visibility
   geo-mcp init      # writes ~/.geo-mcp/projects.yaml + .env templates
   geo-mcp doctor
+  geo-mcp users add client@example.com          # OAuth sign-in account
+  geo-mcp payloads import projects.yaml --user client@example.com
 """
 
 from __future__ import annotations
@@ -45,7 +47,15 @@ def _service():
 
 
 def create_http_app(service, *, host: str, stateless: bool = True):
-    """Streamable HTTP ASGI app wrapped in bearer auth."""
+    """Streamable HTTP ASGI app wrapped in bearer auth (OAuth when configured).
+
+    OAuth activates when ``GEO_PUBLIC_BASE_URL`` is set: the AS endpoints are
+    registered next to ``/mcp`` and the middleware accepts OAuth access tokens
+    (scoped to an account) in addition to the static ``GEO_MCP_TOKEN``
+    (unscoped admin).
+    """
+    from urllib.parse import urlparse
+
     from mcp.server.transport_security import TransportSecuritySettings
 
     from .auth import BearerAuth
@@ -53,19 +63,36 @@ def create_http_app(service, *, host: str, stateless: bool = True):
 
     s = service.settings
     mcp = build_server(service)
+    issuer = (s.public_base_url or "").rstrip("/")
+    if service.oauth is not None:
+        from .oauth import register_oauth_routes
+
+        register_oauth_routes(mcp, service.oauth, issuer)
+
     security = None
-    if s.allowed_hosts:
+    if s.allowed_hosts or issuer:
         hosts = list(dict.fromkeys([*s.allowed_hosts, "127.0.0.1", "localhost", f"127.0.0.1:{s.http_port}",
                                     f"localhost:{s.http_port}"]))
         origins = [f"https://{h}" for h in s.allowed_hosts] + [f"http://{h}" for h in hosts]
+        validate_origin = True
+        if issuer:
+            # The public hostname must pass Host validation (edge routing).
+            pub = urlparse(issuer).hostname
+            if pub:
+                hosts.append(pub)
+            # Browser-based OAuth clients (chatgpt.com, claude.ai, ...) each
+            # send a different Origin that cannot be allow-listed exhaustively.
+            # The OAuth bearer token is the real gate — browsers cannot attach
+            # a victim's token — so Origin validation is disabled instead.
+            validate_origin = False
         security = TransportSecuritySettings(enable_dns_rebinding_protection=True, allowed_hosts=hosts,
-                                             allowed_origins=origins)
+                                             allowed_origins=origins, validate_origin=validate_origin)
     elif host not in LOCAL_HOSTS:
         # Bound to 0.0.0.0 (e.g. Docker) without a host allow-list: the bearer token is the gate.
         security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
     app = mcp.streamable_http_app(streamable_http_path="/mcp", stateless_http=stateless, transport_security=security,
                                   host=host)
-    return BearerAuth(app, s.auth_token)
+    return BearerAuth(app, s.auth_token, oauth=service.oauth, issuer=s.public_base_url)
 
 
 def cmd_serve(a: argparse.Namespace) -> int:
@@ -87,8 +114,13 @@ def cmd_serve(a: argparse.Namespace) -> int:
 
     logging.basicConfig(level=logging.INFO)
     app = create_http_app(service, host=host, stateless=not a.stateful)
-    print(f"geo-mcp {__version__} → http://{host}:{port}/mcp  (auth: {'bearer token' if s.auth_token else 'NONE'})",
-          file=sys.stderr)
+    gates = []
+    if service.oauth is not None:
+        gates.append(f"oauth ({s.public_base_url})")
+    gates.append("bearer token" if s.auth_token else ("NONE" if service.oauth is None else "static token: OFF"))
+    if s.public_base_url:
+        print(f"geo-mcp {__version__} → {s.public_base_url}/mcp  (auth: {', '.join(gates)})", file=sys.stderr)
+    print(f"geo-mcp {__version__} → http://{host}:{port}/mcp  (auth: {', '.join(gates)})", file=sys.stderr)
     # Forwarded headers (X-Forwarded-For/-Proto/-Host) are only believed from
     # the configured proxy peers; with none configured they are ignored, so a
     # remote client cannot spoof its address or the scheme.
@@ -202,6 +234,73 @@ def cmd_doctor(_: argparse.Namespace) -> int:
     return 0 if any(d["engines_configured"].values()) else 1
 
 
+def _oauth_store():
+    from .config import get_settings, reset_settings_cache
+    from .oauth import OAuthStore
+
+    reset_settings_cache()
+    s = get_settings()
+    return OAuthStore(s.data_dir, access_ttl_s=s.oauth_access_ttl_s, refresh_ttl_s=s.oauth_refresh_ttl_s)
+
+
+def _read_password(given: str | None, confirm: bool = True) -> str:
+    import getpass
+
+    pw = given or getpass.getpass("Password (min 8 chars): ")
+    if not given and confirm and pw != getpass.getpass("Repeat: "):
+        print("passwords do not match", file=sys.stderr)
+        sys.exit(1)
+    return pw
+
+
+def cmd_users(a: argparse.Namespace) -> int:
+    store = _oauth_store()
+    try:
+        if a.action == "add":
+            user = store.create_user(a.email, _read_password(a.password), is_admin=a.admin)
+            print(f"created {user['email']}" + (" (admin)" if a.admin else ""))
+        elif a.action == "passwd":
+            store.set_password(a.email, _read_password(a.password))
+            print(f"password updated for {a.email}")
+        elif a.action == "list":
+            for u in store.list_users():
+                print(f"{'admin' if u['is_admin'] else '     '}  {u['email']}  (since {u['created_at']})")
+    except (ValueError, KeyError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_payloads(a: argparse.Namespace) -> int:
+    store = _oauth_store()
+    try:
+        user = store.get_user_by_email(a.user)
+        if not user:
+            raise KeyError(f"No user {a.user} (create one with `geo-mcp users add`)")
+        if a.action == "import":
+            from .config import ProjectStore
+
+            presets = ProjectStore(Path(a.path).expanduser()).list()
+            if a.name:
+                presets = [p for p in presets if p.slug == a.name]
+                if not presets:
+                    raise KeyError(f"No preset '{a.name}' in {a.path}")
+            for p in presets:
+                store.upsert_payload(user["id"], p.slug, p)
+                print(f"{user['email']}  {p.slug}  ({p.company}, {len(p.queries)} queries)")
+        elif a.action == "list":
+            for p in store.list_payloads(user["id"]):
+                print(f"{p['name']}  {p['company']}  {p['queries']} queries  (updated {p['updated_at']})")
+        elif a.action == "rm":
+            if not store.delete_payload(user["id"], a.name):
+                raise KeyError(f"No payload '{a.name}' for {a.user}")
+            print(f"deleted {a.name}")
+    except (ValueError, KeyError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="geo-mcp", description="GEO Analyzer MCP server")
     ap.add_argument("--version", action="version", version=f"geo-mcp {__version__}")
@@ -253,6 +352,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     d = sub.add_parser("doctor", help="Check configuration")
     d.set_defaults(fn=cmd_doctor)
+
+    u = sub.add_parser("users", help="Manage sign-in accounts (OAuth)")
+    u.add_argument("action", choices=["add", "list", "passwd"])
+    u.add_argument("email", nargs="?")
+    u.add_argument("--password", help="Skip the prompt (or pipe it; mainly for scripts)")
+    u.add_argument("--admin", action="store_true")
+    u.set_defaults(fn=cmd_users)
+
+    pl = sub.add_parser("payloads", help="Manage per-account prompt payloads")
+    pl.add_argument("action", choices=["import", "list", "rm"])
+    pl.add_argument("path", nargs="?", help="projects.yaml to import (for 'import')")
+    pl.add_argument("--user", required=True, help="Account email that owns the payloads")
+    pl.add_argument("--name", help="Import only this preset slug")
+    pl.set_defaults(fn=cmd_payloads)
     return ap
 
 

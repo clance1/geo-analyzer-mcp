@@ -1,8 +1,14 @@
 """Bearer-token ASGI middleware for the HTTP transport.
 
-Accepts ``Authorization: Bearer ***`` or ``X-API-Key: ***`` headers.
-``/healthz`` is public. HTML report links may also use ``?token=`` so they
-open in a browser.
+Accepts ``Authorization: Bearer ***`` or ``X-API-Key: ***`` headers. With an
+:class:`~geo_mcp.oauth.OAuthStore` attached (OAuth mode, enabled by
+``GEO_PUBLIC_BASE_URL``), the bearer value is first looked up as an OAuth
+access token; a match signs the request in as that account. The static
+``GEO_MCP_TOKEN`` remains valid and acts as an unscoped admin (CLI/cron/
+legacy clients).
+
+``/healthz`` and the OAuth endpoints are public. HTML report links may also
+use ``?token=`` (static token only) so they open in a browser.
 """
 
 from __future__ import annotations
@@ -12,6 +18,8 @@ import json
 from urllib.parse import parse_qs, unquote
 
 PUBLIC_PATHS = {"/healthz"}
+OAUTH_PUBLIC_PATHS = {"/.well-known/oauth-protected-resource", "/.well-known/oauth-authorization-server",
+                      "/register", "/authorize", "/token", "/revoke"}
 
 
 def _strip_token_param(scope) -> None:
@@ -40,13 +48,20 @@ def _strip_token_param(scope) -> None:
 
 
 class BearerAuth:
-    def __init__(self, app, token: str | None):
+    def __init__(self, app, token: str | None, oauth=None, issuer: str | None = None):
         self.app = app
         self.token = token
+        self.oauth = oauth
+        self.issuer = (issuer or "").rstrip("/")
+        self.public = set(PUBLIC_PATHS) | (OAUTH_PUBLIC_PATHS if oauth else set())
 
-    def _ok(self, scope) -> bool:
-        if not self.token:
-            return True
+    def _authenticate(self, scope) -> tuple[bool, dict | None]:
+        """Returns (ok, signed-in-account-or-None).
+
+        A signed-in account (OAuth) scopes every tool call to that user's
+        payloads and runs; None means static-token/legacy access, which is
+        unscoped (admin).
+        """
         headers = {k.decode().lower(): v.decode() for k, v in scope.get("headers", [])}
         cand = headers.get("x-api-key", "")
         auth = headers.get("authorization", "")
@@ -54,20 +69,39 @@ class BearerAuth:
             cand = auth[7:].strip()
         if not cand and scope.get("path", "").startswith("/reports/"):
             cand = (parse_qs(scope.get("query_string", b"").decode()).get("token") or [""])[0]
-        return bool(cand) and hmac.compare_digest(cand.encode(), self.token.encode())
+        if not cand:
+            # Open mode only when no gate at all is configured.
+            return (self.token is None and self.oauth is None), None
+        if self.oauth is not None:
+            user = self.oauth.user_for_access_token(cand)
+            if user:
+                return True, user
+        if self.token and hmac.compare_digest(cand.encode(), self.token.encode()):
+            return True, None
+        return False, None
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http" or scope.get("path") in PUBLIC_PATHS or scope.get("method") == "OPTIONS":
+        from .oauth import set_current_user
+
+        if scope["type"] != "http" or scope.get("path") in self.public or scope.get("method") == "OPTIONS":
             return await self.app(scope, receive, send)
-        ok = self._ok(scope)
+        ok, user = self._authenticate(scope)
         # The token has been read for authentication; drop it from the scope
         # so the access log (and anything downstream) never sees it.
         _strip_token_param(scope)
         if not ok:
-            body = json.dumps({"error": "unauthorized", "hint": "Send Authorization: Bearer <GEO_MCP_TOKEN>"}).encode()
-            await send({"type": "http.response.start", "status": 401,
-                        "headers": [(b"content-type", b"application/json"),
-                                    (b"www-authenticate", b'Bearer realm="geo-mcp"')]})
+            headers = [(b"content-type", b"application/json")]
+            if self.oauth is not None:
+                meta = f"{self.issuer}/.well-known/oauth-protected-resource".encode()
+                headers.append((b"www-authenticate", b'Bearer realm="geo-mcp", resource_metadata="' + meta + b'"'))
+                body = json.dumps({"error": "unauthorized", "resource_metadata": meta.decode()}).encode()
+            else:
+                headers.append((b"www-authenticate", b'Bearer realm="geo-mcp"'))
+                body = json.dumps({"error": "unauthorized",
+                                   "hint": "Send Authorization: Bearer <GEO_MCP_TOKEN>"}).encode()
+            await send({"type": "http.response.start", "status": 401, "headers": headers})
             await send({"type": "http.response.body", "body": body})
             return
+        if user:
+            set_current_user(user)
         return await self.app(scope, receive, send)

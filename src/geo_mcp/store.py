@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS runs (
   id TEXT PRIMARY KEY,
   kind TEXT NOT NULL,
   project TEXT,
+  user_id TEXT,
   status TEXT NOT NULL,
   created_at TEXT NOT NULL,
   finished_at TEXT,
@@ -31,6 +32,7 @@ CREATE TABLE IF NOT EXISTS runs (
   error TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_runs_project_kind ON runs(project, kind, created_at);
+CREATE INDEX IF NOT EXISTS idx_runs_user ON runs(user_id, created_at);
 """
 
 
@@ -59,6 +61,10 @@ class RunStore:
         self._lock = threading.Lock()
         with self._conn() as c:
             c.executescript(SCHEMA)
+            try:  # migrate a pre-OAuth database in place
+                c.execute("ALTER TABLE runs ADD COLUMN user_id TEXT")
+            except sqlite3.OperationalError:
+                pass  # column already present
 
     def _conn(self) -> sqlite3.Connection:
         c = sqlite3.connect(self.db_path, timeout=30)
@@ -73,12 +79,13 @@ class RunStore:
             raise ValueError(f"invalid run id: {run_id!r}")
         return self.root / "runs" / run_id
 
-    def create(self, kind: str, project: str | None, params: dict[str, Any], trigger: str = "mcp") -> str:
+    def create(self, kind: str, project: str | None, params: dict[str, Any], trigger: str = "mcp",
+               user_id: str | None = None) -> str:
         run_id = datetime.now(UTC).strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
         with self._lock, self._conn() as c:
-            c.execute("INSERT INTO runs(id, kind, project, status, created_at, trigger, params_json) "
-                      "VALUES (?,?,?,?,?,?,?)",
-                      (run_id, kind, project, "running", now(), trigger, json.dumps(params, default=str)))
+            c.execute("INSERT INTO runs(id, kind, project, user_id, status, created_at, trigger, params_json) "
+                      "VALUES (?,?,?,?,?,?,?,?)",
+                      (run_id, kind, project, user_id, "running", now(), trigger, json.dumps(params, default=str)))
         return run_id
 
     def progress(self, run_id: str, done: int, total: int, message: str = "") -> None:
@@ -127,9 +134,9 @@ class RunStore:
             return self._row(c.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone())
 
     def list(self, project: str | None = None, kind: str | None = None, limit: int = 20,
-             status: str | None = None) -> list[dict[str, Any]]:
+             status: str | None = None, user_id: str | None = None) -> list[dict[str, Any]]:
         q, args = "SELECT * FROM runs WHERE 1=1", []
-        for col, val in (("project", project), ("kind", kind), ("status", status)):
+        for col, val in (("project", project), ("kind", kind), ("status", status), ("user_id", user_id)):
             if val:
                 q += f" AND {col}=?"
                 args.append(val)
@@ -138,8 +145,13 @@ class RunStore:
         with self._conn() as c:
             return [self._row(r) for r in c.execute(q, args).fetchall()]  # type: ignore[misc]
 
-    def previous(self, project: str, kind: str, before_id: str) -> dict[str, Any] | None:
+    def previous(self, project: str, kind: str, before_id: str, user_id: str | None = None) -> dict[str, Any] | None:
+        """The previous completed run, scoped to the same account when given."""
         with self._conn() as c:
+            if user_id:
+                return self._row(c.execute(
+                    "SELECT * FROM runs WHERE project=? AND kind=? AND status='complete' AND id<? AND user_id=? "
+                    "ORDER BY id DESC LIMIT 1", (project, kind, before_id, user_id)).fetchone())
             return self._row(c.execute(
                 "SELECT * FROM runs WHERE project=? AND kind=? AND status='complete' AND id<? "
                 "ORDER BY id DESC LIMIT 1", (project, kind, before_id)).fetchone())

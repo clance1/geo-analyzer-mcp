@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.0 — 2026-12-30
+- OAuth 2.1 (MCP spec profile) when `GEO_PUBLIC_BASE_URL` is set: resource/AS discovery documents,
+  RFC 7591 dynamic client registration, authorization-code + PKCE (S256) with login/consent pages,
+  rotating refresh tokens (reuse revokes the family), RFC 7009 revocation. The static
+  `GEO_MCP_TOKEN` remains valid as an unscoped admin for CLI/cron/report links.
+- Accounts (`geo-mcp users add`) each own named **prompt payloads** — the organization profile plus
+  every target prompt and variant, saved server-side via the new `save_payload` / `list_payloads` /
+  `get_payload` / `delete_payload` tools — so clients provide their prompts once and reference them
+  by name in runs.
+- Per-account isolation: runs, trends, reports and payloads are visible only to their owner;
+  admin accounts and the static token see everything. Server presets are hidden from client accounts.
+- Runs are stamped with their owner (existing `runs.db` migrates in place).
+- Login throttling (10 failures / 15 min per email); tokens stored SHA-256-hashed; single-use
+  60-second authorization codes.
+
 ## 0.1.0 — 2026-11-16
 - Initial release: `page_audit`, `ai_visibility`, `sentiment`, `full_analysis` tools and matching prompts.
 - Agent Plugin v1 package (`plugin.json` / `mcp.json` / `skills/geo-analyzer-mcp`): install with

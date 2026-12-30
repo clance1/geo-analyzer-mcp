@@ -83,7 +83,10 @@ class Settings(BaseModel):
     auth_token: str | None = None
     allowed_hosts: list[str] = Field(default_factory=list)
     webhook_url: str | None = None  # POSTed on run completion (Slack-compatible JSON)
-    public_base_url: str | None = None  # used to build report links in webhooks
+    public_base_url: str | None = None  # OAuth issuer + report links (e.g. https://geo.example.com)
+    # OAuth token lifetimes (GEO_PUBLIC_BASE_URL enables OAuth).
+    oauth_access_ttl_s: int = 3600
+    oauth_refresh_ttl_s: int = 30 * 24 * 3600
     # Peers whose X-Forwarded-* headers may be believed. Empty = believe none.
     trusted_proxies: str = ""
 
@@ -110,6 +113,8 @@ class Settings(BaseModel):
             "auth_token": os.getenv("GEO_MCP_TOKEN") or None,
             "webhook_url": os.getenv("GEO_WEBHOOK_URL") or None,
             "public_base_url": os.getenv("GEO_PUBLIC_BASE_URL") or None,
+            "oauth_access_ttl_s": _env_int("GEO_OAUTH_ACCESS_TTL_S", 3600),
+            "oauth_refresh_ttl_s": _env_int("GEO_OAUTH_REFRESH_TTL_S", 30 * 24 * 3600),
             "trusted_proxies": os.getenv("GEO_MCP_TRUSTED_PROXIES") or "",
         }
         str_map = {

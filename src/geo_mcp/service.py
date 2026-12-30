@@ -37,17 +37,46 @@ class GeoService:
         self.settings = settings
         self.projects = ProjectStore(settings.projects_file)
         self.store = RunStore(settings.data_dir)
+        # OAuth + per-account payloads activate when a public base URL is set.
+        self.oauth = None
+        if settings.public_base_url:
+            from .oauth import OAuthStore
+
+            self.oauth = OAuthStore(settings.data_dir, access_ttl_s=settings.oauth_access_ttl_s,
+                                    refresh_ttl_s=settings.oauth_refresh_ttl_s)
         self._tasks: dict[str, asyncio.Task] = {}
         self.store.mark_orphans_failed(older_than_hours=6)
 
     # ── projects ────────────────────────────────────────────────────────────
 
-    def resolve_project(self, project: str | None = None, *, company: str | None = None, website: str | None = None,
+    def resolve_project(self, project: str | None = None, *, user: dict[str, Any] | None = None,
+                        company: str | None = None, website: str | None = None,
                         queries: list[str] | None = None, competitors: list[str] | None = None,
                         core_services: list[str] | None = None, location: str | None = None) -> Project:
-        """Use a preset (by slug/name/domain) and optionally override fields, or build an ad-hoc project."""
+        """Use a preset (by slug/name/domain) and optionally override fields, or build an ad-hoc project.
+
+        A signed-in non-admin account resolves ``project`` against its own
+        saved payloads instead of the server presets, and sees nothing else:
+        presets can hold real client data that must not leak between accounts.
+        """
         base: dict[str, Any] = {}
-        if project:
+        if user is not None and not user.get("is_admin"):
+            if not self.oauth:
+                raise ValueError("OAuth is not configured on this server; connect with the static token instead.")
+            if project:
+                payload = self.oauth.get_payload(user["id"], project)
+                if payload is None:
+                    names = ", ".join(p["name"] for p in self.oauth.list_payloads(user["id"])) or "(none saved)"
+                    raise KeyError(f"No payload named '{project}' for this account. Saved: {names}")
+                base = payload.model_dump()
+            elif not (company and website):
+                mine = self.oauth.list_payloads(user["id"])
+                if len(mine) == 1:
+                    base = self.oauth.get_payload(user["id"], mine[0]["name"]).model_dump()  # type: ignore[union-attr]
+                else:
+                    names = ", ".join(p["name"] for p in mine) or "(none saved — call save_payload first)"
+                    raise ValueError(f"Pass `project` (one of: {names}) or both `company` and `website`.")
+        elif project:
             base = self.projects.get(project).model_dump()
         elif not (company and website):
             presets = self.projects.list()
@@ -61,7 +90,7 @@ class GeoService:
             if v:
                 base[k] = v
         if queries:
-            base["queries"] = [PresetQuery(query=q).model_dump() for q in queries]
+            base["queries"] = [PresetQuery.model_validate(q).model_dump() for q in queries]
         if competitors:
             base["competitors"] = [Competitor.model_validate(c).model_dump() for c in competitors]
         if company and not project:
@@ -92,8 +121,9 @@ class GeoService:
     # ── running ─────────────────────────────────────────────────────────────
 
     def start_background(self, kind: str, project: Project | None, params: dict[str, Any],
-                         trigger: str = "mcp", progress: ProgressFn | None = None) -> str:
-        run_id = self.store.create(kind, project.slug if project else None, params, trigger)
+                         trigger: str = "mcp", progress: ProgressFn | None = None,
+                         user_id: str | None = None) -> str:
+        run_id = self.store.create(kind, project.slug if project else None, params, trigger, user_id=user_id)
         task = asyncio.create_task(self._safe(run_id, kind, project, params, progress))
         self._tasks[run_id] = task
         task.add_done_callback(lambda _t: self._tasks.pop(run_id, None))
@@ -106,8 +136,8 @@ class GeoService:
             pass
 
     async def run(self, kind: str, project: Project | None, params: dict[str, Any], *, trigger: str = "mcp",
-                  progress: ProgressFn | None = None) -> dict[str, Any]:
-        run_id = self.store.create(kind, project.slug if project else None, params, trigger)
+                  progress: ProgressFn | None = None, user_id: str | None = None) -> dict[str, Any]:
+        run_id = self.store.create(kind, project.slug if project else None, params, trigger, user_id=user_id)
         return await self._execute(run_id, kind, project, params, progress)
 
     async def _execute(self, run_id: str, kind: str, project: Project | None, params: dict[str, Any],
@@ -128,7 +158,8 @@ class GeoService:
             data, warnings = await self._compute(kind, project, params, prog)
             data["warnings"] = warnings
             metrics = insights.metrics_for(kind, data)
-            prev = self.store.previous(project.slug, kind, run_id) if project else None
+            owner = (self.store.get(run_id) or {}).get("user_id")
+            prev = self.store.previous(project.slug, kind, run_id, user_id=owner) if project else None
             d = insights.deltas(metrics, (prev or {}).get("metrics"))
             alerts = insights.alerts_for(kind, metrics, d, project)
             if kind != "full_analysis":
@@ -279,10 +310,16 @@ class GeoService:
 
     # ── reading ─────────────────────────────────────────────────────────────
 
-    def summarize(self, run_id: str) -> dict[str, Any]:
-        """Compact, LLM-friendly view of a run (full data lives in the run folder / resources)."""
+    def summarize(self, run_id: str, user: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Compact, LLM-friendly view of a run (full data lives in the run folder / resources).
+
+        A signed-in non-admin account can only read its own runs; anything
+        else is reported as unknown, so run ids are not enumerable.
+        """
         rec = self.store.get(run_id)
         if not rec:
+            raise KeyError(f"Unknown run_id {run_id}")
+        if user is not None and not user.get("is_admin") and rec.get("user_id") != user.get("id"):
             raise KeyError(f"Unknown run_id {run_id}")
         out: dict[str, Any] = {"run_id": run_id, "kind": rec["kind"], "project": rec["project"],
                                "status": rec["status"], "created_at": rec["created_at"],
@@ -312,8 +349,11 @@ class GeoService:
             out["report"]["url"] = f"{self.settings.public_base_url.rstrip('/')}/reports/{run_id}"
         return out
 
-    def trends(self, project: str, kind: str, metrics: list[str] | None = None, limit: int = 12) -> dict[str, Any]:
-        runs = list(reversed(self.store.list(project=project, kind=kind, status="complete", limit=limit)))
+    def trends(self, project: str, kind: str, metrics: list[str] | None = None, limit: int = 12,
+               user: dict[str, Any] | None = None) -> dict[str, Any]:
+        uid = user["id"] if user is not None and not user.get("is_admin") else None
+        runs = list(reversed(self.store.list(project=project, kind=kind, status="complete", limit=limit,
+                                             user_id=uid)))
         keys = metrics or sorted({k for r in runs for k in (r["metrics"] or {})})
         series = {k: [{"run_id": r["id"], "at": r["created_at"], "value": (r["metrics"] or {}).get(k)} for r in runs]
                   for k in keys}
@@ -325,10 +365,13 @@ class GeoService:
                              "min": min(vals), "max": max(vals)}
         return {"project": project, "kind": kind, "runs": len(runs), "summary": change, "series": series}
 
-    def compare(self, run_a: str, run_b: str) -> dict[str, Any]:
+    def compare(self, run_a: str, run_b: str, user: dict[str, Any] | None = None) -> dict[str, Any]:
         a, b = self.store.get(run_a), self.store.get(run_b)
         if not a or not b:
             raise KeyError("Unknown run id")
+        if user is not None and not user.get("is_admin"):
+            if a.get("user_id") != user["id"] or b.get("user_id") != user["id"]:
+                raise KeyError("Unknown run id")
         d = insights.deltas(b["metrics"] or {}, a["metrics"] or {})
         out: dict[str, Any] = {"from": run_a, "to": run_b, "kind": [a["kind"], b["kind"]], "metric_changes": d}
         da, db = self.store.load_data(run_a) or {}, self.store.load_data(run_b) or {}
@@ -352,12 +395,16 @@ class GeoService:
         except Exception as e:  # noqa: BLE001
             projects, perr = [], str(e)
         j = Judge(s)
+        oauth: dict[str, Any] = {"enabled": False}
+        if self.oauth:
+            oauth = {"enabled": True, "issuer": s.public_base_url, **self.oauth.counts()}
         return {"engines_configured": available_engines(s), "default_engines": s.default_engines,
                 "models": {"claude": s.claude_model, "chatgpt": s.chatgpt_model, "gemini": s.gemini_model,
                            "perplexity": s.perplexity_model},
                 "judge": {"available": j.available, "model": j.model},
                 "projects_file": str(s.projects_file), "projects": projects, "projects_error": perr,
                 "data_dir": str(s.data_dir), "auth_token_set": bool(s.auth_token),
+                "oauth": oauth,
                 "webhook": bool(s.webhook_url)}
 
     async def _notify(self, summary: dict[str, Any]) -> None:
