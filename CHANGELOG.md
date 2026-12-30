@@ -14,6 +14,10 @@
 - Runs are stamped with their owner (existing `runs.db` migrates in place).
 - Login throttling (10 failures / 15 min per email); tokens stored SHA-256-hashed; single-use
   60-second authorization codes.
+- Optional **Cloudflare Access mode** (`GEO_CF_ACCESS_TEAM`): when the endpoint is published behind
+  an Access app, Cloudflare runs the MCP OAuth flow at the edge and geo-mcp validates the presented
+  token via `/cdn-cgi/access/get-identity` (cached, fail-closed). Access identities map to accounts
+  (auto-provisioned; `GEO_MCP_ADMIN_EMAILS` grants admin) with the same payload/run scoping.
 
 ## 0.1.0 — 2026-11-16
 - Initial release: `page_audit`, `ai_visibility`, `sentiment`, `full_analysis` tools and matching prompts.

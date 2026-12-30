@@ -87,6 +87,9 @@ class Settings(BaseModel):
     # OAuth token lifetimes (GEO_PUBLIC_BASE_URL enables OAuth).
     oauth_access_ttl_s: int = 3600
     oauth_refresh_ttl_s: int = 30 * 24 * 3600
+    # Cloudflare Access validation (GEO_CF_ACCESS_TEAM enables it; requires GEO_PUBLIC_BASE_URL).
+    cf_access_team: str | None = None  # e.g. myteam.cloudflareaccess.com
+    admin_emails: list[str] = Field(default_factory=list)  # GEO_MCP_ADMIN_EMAILS: Access identities that are admins
     # Peers whose X-Forwarded-* headers may be believed. Empty = believe none.
     trusted_proxies: str = ""
 
@@ -115,6 +118,9 @@ class Settings(BaseModel):
             "public_base_url": os.getenv("GEO_PUBLIC_BASE_URL") or None,
             "oauth_access_ttl_s": _env_int("GEO_OAUTH_ACCESS_TTL_S", 3600),
             "oauth_refresh_ttl_s": _env_int("GEO_OAUTH_REFRESH_TTL_S", 30 * 24 * 3600),
+            "cf_access_team": os.getenv("GEO_CF_ACCESS_TEAM") or None,
+            "admin_emails": [e.strip().lower() for e in
+                             (os.getenv("GEO_MCP_ADMIN_EMAILS") or "").split(",") if e.strip()],
             "trusted_proxies": os.getenv("GEO_MCP_TRUSTED_PROXIES") or "",
         }
         str_map = {

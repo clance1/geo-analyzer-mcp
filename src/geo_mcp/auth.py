@@ -48,19 +48,22 @@ def _strip_token_param(scope) -> None:
 
 
 class BearerAuth:
-    def __init__(self, app, token: str | None, oauth=None, issuer: str | None = None):
+    def __init__(self, app, token: str | None, oauth=None, issuer: str | None = None,
+                 cf=None, admin_emails: set[str] | None = None):
         self.app = app
         self.token = token
         self.oauth = oauth
         self.issuer = (issuer or "").rstrip("/")
+        self.cf = cf
+        self.admin_emails = admin_emails or set()
         self.public = set(PUBLIC_PATHS) | (OAUTH_PUBLIC_PATHS if oauth else set())
 
     def _authenticate(self, scope) -> tuple[bool, dict | None]:
         """Returns (ok, signed-in-account-or-None).
 
-        A signed-in account (OAuth) scopes every tool call to that user's
-        payloads and runs; None means static-token/legacy access, which is
-        unscoped (admin).
+        A signed-in account (OAuth or Cloudflare Access) scopes every tool
+        call to that user's payloads and runs; None means static-token/legacy
+        access, which is unscoped (admin).
         """
         headers = {k.decode().lower(): v.decode() for k, v in scope.get("headers", [])}
         cand = headers.get("x-api-key", "")
@@ -76,6 +79,17 @@ class BearerAuth:
             user = self.oauth.user_for_access_token(cand)
             if user:
                 return True, user
+        if self.cf is not None:
+            # A Cloudflare Access token (JWT): Cloudflare validates it and
+            # returns the identity; the account is auto-provisioned on first
+            # sight. Payloads/runs stay scoped exactly like native OAuth.
+            from .cf_access import account_for_identity
+
+            identity = self.cf.identity(cand)
+            if identity is not None:
+                account = account_for_identity(self.oauth, identity, self.admin_emails)
+                if account is not None:
+                    return True, account
         if self.token and hmac.compare_digest(cand.encode(), self.token.encode()):
             return True, None
         return False, None

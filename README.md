@@ -212,6 +212,28 @@ is the gate; Host/DNS-rebinding validation stays on.
 
 Token lifetimes: `GEO_OAUTH_ACCESS_TTL_S` (default 3600) and `GEO_OAUTH_REFRESH_TTL_S` (default 30 days).
 
+### Alternative: Cloudflare Access as the authorization server
+
+If the endpoint is published behind a **Cloudflare Access** application, Cloudflare already runs the
+MCP OAuth flow at the edge (it serves `/.well-known/oauth-protected-resource` and the
+authorization-code flow itself) — clients authenticate with whatever identity policy you configure
+in the Zero Trust dashboard, and present the resulting Access token as a bearer token. geo-mcp can
+consume that instead of running its own login forms:
+
+```bash
+GEO_CF_ACCESS_TEAM=myteam.cloudflareaccess.com   # your Access team domain
+GEO_MCP_ADMIN_EMAILS=you@example.com            # Access identities that get admin
+# (requires GEO_PUBLIC_BASE_URL for the account store)
+```
+
+Validation follows Cloudflare's documented origin pattern: the server calls
+`https://<team>/cdn-cgi/access/get-identity` with the presented token — Cloudflare verifies the
+signature/expiry/audience server-side and returns the identity — so there is no key management or
+crypto dependency; results are cached per token. A valid identity maps to an account (auto-created
+on first sight, with an unguessable local password that is never used) and gets the same
+payload/run scoping as native OAuth. Policies ("who may connect") are then entirely Access
+dashboard rules; fine-grained in-app policies are still a future item.
+
 **Reverse proxying (path-based routing).** The OAuth endpoints live at the root (`/authorize`,
 `/token`, `/register`, `/revoke`, `/.well-known/…`) next to `/mcp`. Route the well-known paths,
 `/mcp` and (if you use them) `/api/*` to this server, everything else to your other apps — e.g.

@@ -69,6 +69,16 @@ def create_http_app(service, *, host: str, stateless: bool = True):
 
         register_oauth_routes(mcp, service.oauth, issuer)
 
+    cf = None
+    if s.cf_access_team:
+        if service.oauth is None:
+            print("GEO_CF_ACCESS_TEAM set without GEO_PUBLIC_BASE_URL: Access validation needs the "
+                  "account store; ignoring.", file=sys.stderr)
+        else:
+            from .cf_access import CFAccess
+
+            cf = CFAccess(s.cf_access_team)
+
     security = None
     if s.allowed_hosts or issuer:
         hosts = list(dict.fromkeys([*s.allowed_hosts, "127.0.0.1", "localhost", f"127.0.0.1:{s.http_port}",
@@ -92,7 +102,8 @@ def create_http_app(service, *, host: str, stateless: bool = True):
         security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
     app = mcp.streamable_http_app(streamable_http_path="/mcp", stateless_http=stateless, transport_security=security,
                                   host=host)
-    return BearerAuth(app, s.auth_token, oauth=service.oauth, issuer=s.public_base_url)
+    return BearerAuth(app, s.auth_token, oauth=service.oauth, issuer=s.public_base_url, cf=cf,
+                      admin_emails=set(s.admin_emails))
 
 
 def cmd_serve(a: argparse.Namespace) -> int:

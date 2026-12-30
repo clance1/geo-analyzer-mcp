@@ -369,3 +369,95 @@ def test_user_management(tmp_path: Path):
     # scrypt hashes round-trip
     assert verify_password("pw", hash_password("pw"))
     assert not verify_password("pw", hash_password("other"))
+
+
+# ── Cloudflare Access mode ────────────────────────────────────────────────────
+
+import httpx  # noqa: E402 — used by the respx mocks below
+
+TEAM = "team.cloudflareaccess.com"
+IDENTITY_URL = f"https://{TEAM}/cdn-cgi/access/get-identity"
+
+
+def _cf_service(oauth_service: GeoService, admins: str = "") -> GeoService:
+    oauth_service.settings.cf_access_team = TEAM
+    oauth_service.settings.admin_emails = [e for e in admins.split(",") if e]
+    return oauth_service
+
+
+def test_cf_access_token_authenticates_and_scopes(oauth_service: GeoService):
+    import respx
+
+    svc = _cf_service(oauth_service)
+    with respx.mock:
+        route = respx.get(IDENTITY_URL).mock(
+            return_value=httpx.Response(200, json={"email": "newbie@example.test", "name": "New", "id": "u1"}))
+        with TestClient(create_http_app(svc, host="127.0.0.1"), base_url="https://testserver") as tc:
+            r = tc.get("/api/runs", headers={"Authorization": "Bearer cf-jwt-1"})
+            assert r.status_code == 200 and r.json() == []
+            # the account was auto-provisioned on first sight
+            u = svc.oauth.get_user_by_email("newbie@example.test")
+            assert u and not u["is_admin"]
+            # payload saved for that account resolves through the HTTP surface
+            svc.oauth.upsert_payload(u["id"], "cf-payload", PAYLOAD)
+            r = tc.post("/api/run/ai-visibility", json={"project": "cf-payload", "wait_seconds": 30},
+                        headers={"Authorization": "Bearer cf-jwt-1"})
+            assert r.status_code == 200, r.text
+            # repeated requests reuse the cached identity (one upstream call)
+            assert tc.get("/api/runs", headers={"Authorization": "Bearer cf-jwt-1"}).status_code == 200
+            assert route.call_count == 1
+
+
+def test_cf_access_rejected_token_is_a_401(oauth_service: GeoService):
+    import respx
+
+    svc = _cf_service(oauth_service)
+    with respx.mock:
+        respx.get(IDENTITY_URL).mock(return_value=httpx.Response(401, json={"error": "access denied"}))
+        with TestClient(create_http_app(svc, host="127.0.0.1"), base_url="https://testserver") as tc:
+            assert tc.get("/api/runs", headers={"Authorization": "Bearer not-a-real-jwt"}).status_code == 401
+            # and the failed validation is not cached as an account
+            assert svc.oauth.get_user_by_email("anyone@example.test") is None
+
+
+def test_cf_access_network_error_fails_closed(oauth_service: GeoService):
+    import respx
+
+    svc = _cf_service(oauth_service)
+    with respx.mock:
+        respx.get(IDENTITY_URL).mock(side_effect=httpx.ConnectError("nope"))
+        with TestClient(create_http_app(svc, host="127.0.0.1"), base_url="https://testserver") as tc:
+            assert tc.get("/api/runs", headers={"Authorization": "Bearer cf-jwt-1"}).status_code == 401
+
+
+def test_cf_access_admin_email_is_admin(oauth_service: GeoService):
+    import respx
+
+    svc = _cf_service(oauth_service, admins="boss@example.test")
+    other = svc.oauth.create_user("other@example.test", "password-2")
+    svc.store.create("page_audit", "acme-adu", {}, user_id=other["id"])
+    with respx.mock:
+        respx.get(IDENTITY_URL).mock(
+            return_value=httpx.Response(200, json={"email": "boss@example.test", "id": "b1"}))
+        with TestClient(create_http_app(svc, host="127.0.0.1"), base_url="https://testserver") as tc:
+            r = tc.get("/api/runs", headers={"Authorization": "Bearer boss-jwt"})
+            assert r.status_code == 200
+            ids = [x["id"] for x in r.json()]
+            assert len(ids) == 1  # the other account's run is visible to the admin
+
+
+def test_cf_identity_unit_cache_and_validation(tmp_path: Path):
+    import respx
+
+    from geo_mcp.cf_access import CFAccess
+
+    cf = CFAccess(TEAM, cache_ttl_s=60)
+    with respx.mock:
+        route = respx.get(IDENTITY_URL).mock(
+            return_value=httpx.Response(200, json={"email": "X@Example.test ", "name": "X", "exp": 123}))
+        ident = cf.identity("tok")
+        assert ident["email"] == "x@example.test"  # normalized
+        cf.identity("tok")
+        assert route.call_count == 1  # cached
+        respx.get(IDENTITY_URL).mock(return_value=httpx.Response(200, json={"no": "email"}))
+        assert cf.identity("tok2") is None  # identity without an email is refused
